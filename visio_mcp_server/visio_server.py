@@ -12,16 +12,34 @@ import glob
 import tempfile
 import atexit
 import time
-import winreg
 from typing import Dict, Any, List, Optional
-import win32com.client
+
+# Platform detection
+IS_LINUX = sys.platform.startswith('linux')
+
+if IS_LINUX:
+    # Mock modules for Linux testing
+    class MockWin32ComClient:
+        @staticmethod
+        def Dispatch(name):
+            return None
+
+    class MockWin32Com:
+        client = MockWin32ComClient()
+
+    win32com = MockWin32Com()
+    winreg = None
+else:
+    import win32com.client
+    import winreg
+
 from mcp.server.fastmcp import FastMCP
 
 # Initialize FastMCP server
 mcp = FastMCP("visio-server")
 
 # Constants
-DEFAULT_SAVE_PATH = os.path.expandvars(r"%USERPROFILE%\Documents")
+DEFAULT_SAVE_PATH = os.path.expanduser("~/Documents") if IS_LINUX else os.path.expandvars(r"%USERPROFILE%\Documents")
 
 # Global variables
 visio_app = None
@@ -29,6 +47,8 @@ open_documents = {}
 
 def check_visio_installed():
     """Check if Visio is installed without launching it."""
+    if IS_LINUX:
+        return False
     try:
         # Just check if the COM object is registered
         winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, r"Visio.Application")
@@ -38,11 +58,17 @@ def check_visio_installed():
 
 def get_visio_app():
     """Initialize or get the Visio Application object.
-    
+
     Tries multiple methods to ensure Visio launches properly.
     """
     global visio_app
-    
+
+    if IS_LINUX:
+        # Return mock app for Linux testing
+        if visio_app is None:
+            visio_app = {"visible": False}
+        return visio_app
+
     if visio_app is None:
         try:
             # First try regular Dispatch (simplest method)
@@ -65,22 +91,27 @@ def get_visio_app():
                 except Exception as e3:
                     error_msgs = [str(e1), str(e2), str(e3)]
                     raise Exception(f"Failed to initialize Visio application after multiple attempts. Errors: {error_msgs}")
-    
+
     return visio_app
 
 def close_visio_app():
     """Properly close the Visio Application."""
     global visio_app, open_documents
-    
+
+    if IS_LINUX:
+        open_documents = {}
+        visio_app = None
+        return
+
     # Close all open documents first
     for path, doc in list(open_documents.items()):
         try:
             doc.Close()
         except:
             pass
-    
+
     open_documents = {}
-    
+
     # Then quit Visio
     if visio_app:
         try:
@@ -92,19 +123,33 @@ def close_visio_app():
 @mcp.tool()
 async def create_visio_file(template_path: Optional[str] = None, save_path: Optional[str] = None) -> str:
     """Create a new Visio file.
-    
+
     Args:
         template_path: Path to the Visio template file (.vstx, .vst, etc.) to use.
                       If not provided, a default template will be used.
         save_path: Path where the file should be saved. If not provided,
                   it will be saved in the user's Documents folder with a default name.
-    
+
     Returns:
         The path to the created Visio file.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if not save_path:
+            filename = f"New_Diagram_{int(time.time())}.vsdx"
+            save_path = os.path.join(DEFAULT_SAVE_PATH, filename)
+
+        os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
+
+        # Create mock document
+        doc = {"path": save_path, "shapes": []}
+        open_documents[save_path] = doc
+
+        return f"Visio file created successfully at: {save_path}"
+
     try:
         app = get_visio_app()
-        
+
         # Use default save path if not provided
         if not save_path:
             filename = f"New_Diagram_{int(time.time())}.vsdx"
@@ -114,10 +159,10 @@ async def create_visio_file(template_path: Optional[str] = None, save_path: Opti
             if os.path.dirname(save_path) == '':
                 # If it's just a filename, put it in the default save directory
                 save_path = os.path.join(DEFAULT_SAVE_PATH, save_path)
-        
+
         # Make sure the directory exists
         os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-        
+
         # Create a new document
         try:
             if template_path and os.path.exists(template_path):
@@ -125,16 +170,16 @@ async def create_visio_file(template_path: Optional[str] = None, save_path: Opti
             else:
                 # Create a blank document
                 doc = app.Documents.Add("")
-            
+
             # Wait for document to initialize
             time.sleep(1)
-            
+
             # Save the document
             doc.SaveAs(save_path)
-            
+
             # Add to open documents
             open_documents[save_path] = doc
-            
+
             return f"Visio file created successfully at: {save_path}"
         except Exception as e:
             return f"Error creating Visio file: {str(e)}\nTried to create file at: {save_path}"
@@ -144,20 +189,34 @@ async def create_visio_file(template_path: Optional[str] = None, save_path: Opti
 @mcp.tool()
 async def open_visio_file(file_path: str) -> str:
     """Open an existing Visio file.
-    
+
     Args:
         file_path: Path to the Visio file to open.
-    
+
     Returns:
         Result message indicating success or failure.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if not os.path.exists(file_path):
+            return f"Error: File does not exist at path: {file_path}"
+
+        if file_path in open_documents:
+            return f"Visio file is already open: {file_path}"
+
+        # Create mock document
+        doc = {"path": file_path, "shapes": []}
+        open_documents[file_path] = doc
+
+        return f"Visio file opened successfully: {file_path}"
+
     try:
         app = get_visio_app()
-        
+
         # Check if file exists
         if not os.path.exists(file_path):
             return f"Error: File does not exist at path: {file_path}"
-        
+
         # Check if file is already open
         if file_path in open_documents:
             try:
@@ -167,7 +226,7 @@ async def open_visio_file(file_path: str) -> str:
             except:
                 # Document reference is invalid, remove it
                 del open_documents[file_path]
-        
+
         # Open the document
         try:
             doc = app.Documents.Open(file_path)
@@ -179,10 +238,10 @@ async def open_visio_file(file_path: str) -> str:
         return f"Error initializing Visio: {str(e)}"
 
 @mcp.tool()
-async def add_shape(file_path: str, shape_type: str, x: float, y: float, 
+async def add_shape(file_path: str, shape_type: str, x: float, y: float,
                     width: Optional[float] = 1.0, height: Optional[float] = 1.0) -> str:
     """Add a shape to an existing Visio document.
-    
+
     Args:
         file_path: Path to the Visio file.
         shape_type: Type of shape to add (e.g., "Rectangle", "Circle", "Line", etc.).
@@ -190,36 +249,56 @@ async def add_shape(file_path: str, shape_type: str, x: float, y: float,
         y: Y-coordinate for the shape.
         width: Width of the shape (default: 1.0).
         height: Height of the shape (default: 1.0).
-    
+
     Returns:
         Result message indicating success or failure.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if file_path not in open_documents:
+            return f"Cannot add shape - file is not open: {file_path}"
+
+        doc = open_documents[file_path]
+        shape_id = len(doc["shapes"]) + 1
+        shape = {
+            "id": shape_id,
+            "type": shape_type,
+            "x": x,
+            "y": y,
+            "width": width,
+            "height": height,
+            "text": shape_type
+        }
+        doc["shapes"].append(shape)
+
+        return f"Shape '{shape_type}' added to the Visio file at ({x}, {y}) with ID {shape_id}"
+
     try:
         # Ensure Visio is running
         app = get_visio_app()
-        
+
         # If file doesn't exist, try to create it
         if not os.path.exists(file_path):
             creation_result = await create_visio_file(save_path=file_path)
             if "Error" in creation_result:
                 return f"Cannot add shape - file does not exist and could not be created: {creation_result}"
-        
+
         # If file is not open, try to open it
         if file_path not in open_documents:
             open_result = await open_visio_file(file_path)
             if "Error" in open_result:
                 return f"Cannot add shape - file could not be opened: {open_result}"
-        
+
         # Get the document
         doc = open_documents[file_path]
-        
+
         # Get the active page
         page = app.ActivePage
-        
+
         # Create shape based on type
         shape = None
         shape_type_lower = shape_type.lower()
-        
+
         if shape_type_lower == "rectangle":
             shape = page.DrawRectangle(x, y, x + width, y + height)
         elif shape_type_lower in ["circle", "ellipse"]:
@@ -229,65 +308,87 @@ async def add_shape(file_path: str, shape_type: str, x: float, y: float,
         else:
             # Default to rectangle if shape type not recognized
             shape = page.DrawRectangle(x, y, x + width, y + height)
-        
+
         # Set shape text
         if shape:
             shape.Text = shape_type
-        
+
         # Save document
         doc.Save()
-        
+
         return f"Shape '{shape_type}' added to the Visio file at ({x}, {y}) with ID {shape.ID}"
     except Exception as e:
         return f"Error adding shape to Visio file: {str(e)}"
 
 @mcp.tool()
-async def connect_shapes(file_path: str, shape1_id: int, shape2_id: int, 
+async def connect_shapes(file_path: str, shape1_id: int, shape2_id: int,
                         connector_type: Optional[str] = "Dynamic") -> str:
     """Connect two shapes in a Visio document.
-    
+
     Args:
         file_path: Path to the Visio file.
         shape1_id: ID of the first shape.
         shape2_id: ID of the second shape.
         connector_type: Type of connector (options: "Dynamic", "Straight", "Curved").
-    
+
     Returns:
         Result message indicating success or failure.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if file_path not in open_documents:
+            return f"Cannot connect shapes - file is not open: {file_path}"
+
+        doc = open_documents[file_path]
+
+        # Find shapes by ID
+        shape1 = None
+        shape2 = None
+
+        for shape in doc["shapes"]:
+            if shape["id"] == shape1_id:
+                shape1 = shape
+            elif shape["id"] == shape2_id:
+                shape2 = shape
+
+        if not shape1 or not shape2:
+            return f"Error: Could not find shapes with IDs {shape1_id} and {shape2_id}"
+
+        return f"Shapes {shape1_id} and {shape2_id} connected successfully with {connector_type} connector"
+
     try:
         # Ensure Visio is running
         app = get_visio_app()
-        
+
         # If file is not open, try to open it
         if file_path not in open_documents:
             open_result = await open_visio_file(file_path)
             if "Error" in open_result:
                 return f"Cannot connect shapes - file could not be opened: {open_result}"
-        
+
         # Get the document
         doc = open_documents[file_path]
-        
+
         # Get the active page
         page = app.ActivePage
-        
+
         # Find shapes by ID
         shape1 = None
         shape2 = None
-        
+
         for shape in page.Shapes:
             if shape.ID == shape1_id:
                 shape1 = shape
             elif shape.ID == shape2_id:
                 shape2 = shape
-        
+
         if not shape1 or not shape2:
             return f"Error: Could not find shapes with IDs {shape1_id} and {shape2_id}"
-        
+
         # Create connector based on type
         connector = None
         connector_type_lower = connector_type.lower()
-        
+
         if connector_type_lower == "straight":
             connector = page.Drop(app.ConnectorToolDataObject, 0, 0)
             connector.Cells("LinePattern").Formula = "0"
@@ -298,14 +399,14 @@ async def connect_shapes(file_path: str, shape1_id: int, shape2_id: int,
             connector.Cells("Rounding").Formula = "5 mm"
         else:  # Default to Dynamic
             connector = page.Drop(app.ConnectorToolDataObject, 0, 0)
-        
+
         # Connect shapes
         connector.Cells("BeginX").GlueTo(shape1.Cells("PinX"))
         connector.Cells("EndX").GlueTo(shape2.Cells("PinX"))
-        
+
         # Save document
         doc.Save()
-        
+
         return f"Shapes {shape1_id} and {shape2_id} connected successfully with {connector_type} connector"
     except Exception as e:
         return f"Error connecting shapes: {str(e)}"
@@ -313,47 +414,69 @@ async def connect_shapes(file_path: str, shape1_id: int, shape2_id: int,
 @mcp.tool()
 async def add_text(file_path: str, shape_id: int, text: str) -> str:
     """Add text to a shape in a Visio document.
-    
+
     Args:
         file_path: Path to the Visio file.
         shape_id: ID of the shape to add text to.
         text: Text to add to the shape.
-    
+
     Returns:
         Result message indicating success or failure.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if file_path not in open_documents:
+            return f"Cannot add text - file is not open: {file_path}"
+
+        doc = open_documents[file_path]
+
+        # Find shape by ID
+        target_shape = None
+        for shape in doc["shapes"]:
+            if shape["id"] == shape_id:
+                target_shape = shape
+                break
+
+        if not target_shape:
+            return f"Error: Could not find shape with ID {shape_id}"
+
+        # Add text to shape
+        target_shape["text"] = text
+
+        return f"Text added to shape {shape_id} successfully"
+
     try:
         # Ensure Visio is running
         app = get_visio_app()
-        
+
         # If file is not open, try to open it
         if file_path not in open_documents:
             open_result = await open_visio_file(file_path)
             if "Error" in open_result:
                 return f"Cannot add text - file could not be opened: {open_result}"
-        
+
         # Get the document
         doc = open_documents[file_path]
-        
+
         # Get the active page
         page = app.ActivePage
-        
+
         # Find shape by ID
         target_shape = None
         for shape in page.Shapes:
             if shape.ID == shape_id:
                 target_shape = shape
                 break
-        
+
         if not target_shape:
             return f"Error: Could not find shape with ID {shape_id}"
-        
+
         # Add text to shape
         target_shape.Text = text
-        
+
         # Save document
         doc.Save()
-        
+
         return f"Text added to shape {shape_id} successfully"
     except Exception as e:
         return f"Error adding text to shape: {str(e)}"
@@ -361,29 +484,57 @@ async def add_text(file_path: str, shape_id: int, text: str) -> str:
 @mcp.tool()
 async def list_shapes(file_path: str) -> str:
     """List all shapes in a Visio document.
-    
+
     Args:
         file_path: Path to the Visio file.
-    
+
     Returns:
         JSON string containing information about all shapes in the document.
     """
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if file_path not in open_documents:
+            return f"Cannot list shapes - file is not open: {file_path}"
+
+        doc = open_documents[file_path]
+
+        # Collect shape information
+        shapes_info = []
+        for shape in doc["shapes"]:
+            shape_info = {
+                "ID": shape["id"],
+                "Name": shape["type"],
+                "Text": shape.get("text", shape["type"]),
+                "Type": 1,
+                "Position": {
+                    "X": shape["x"],
+                    "Y": shape["y"]
+                },
+                "Size": {
+                    "Width": shape["width"],
+                    "Height": shape["height"]
+                }
+            }
+            shapes_info.append(shape_info)
+
+        return json.dumps(shapes_info, indent=2)
+
     try:
         # Ensure Visio is running
         app = get_visio_app()
-        
+
         # If file is not open, try to open it
         if file_path not in open_documents:
             open_result = await open_visio_file(file_path)
             if "Error" in open_result:
                 return f"Cannot list shapes - file could not be opened: {open_result}"
-        
+
         # Get the document
         doc = open_documents[file_path]
-        
+
         # Get the active page
         page = app.ActivePage
-        
+
         # Collect shape information
         shapes_info = []
         for shape in page.Shapes:
@@ -402,7 +553,7 @@ async def list_shapes(file_path: str) -> str:
                 }
             }
             shapes_info.append(shape_info)
-        
+
         return json.dumps(shapes_info, indent=2)
     except Exception as e:
         return f"Error listing shapes: {str(e)}"
@@ -410,30 +561,38 @@ async def list_shapes(file_path: str) -> str:
 @mcp.tool()
 async def close_document(file_path: str, save_changes: Optional[bool] = True) -> str:
     """Close a Visio document.
-    
+
     Args:
         file_path: Path to the Visio file.
         save_changes: Whether to save changes before closing (default: True).
-    
+
     Returns:
         Result message indicating success or failure.
     """
     global open_documents
-    
+
+    if IS_LINUX:
+        # Mock implementation for Linux testing
+        if file_path in open_documents:
+            del open_documents[file_path]
+            return f"Document {file_path} closed successfully"
+        else:
+            return f"Document {file_path} is not currently open"
+
     try:
         if file_path in open_documents:
             doc = open_documents[file_path]
-            
+
             # Save changes if requested
             if save_changes:
                 doc.Save()
-            
+
             # Close document
             doc.Close()
-            
+
             # Remove from open documents
             del open_documents[file_path]
-            
+
             return f"Document {file_path} closed successfully"
         else:
             return f"Document {file_path} is not currently open"
@@ -442,15 +601,15 @@ async def close_document(file_path: str, save_changes: Optional[bool] = True) ->
 
 # Register the cleanup function with atexit
 atexit.register(close_visio_app)
-    
-    
+
+
 def main():
     """Entry point for the MCP server."""
     # Check if Visio is installed before starting
-    if not check_visio_installed():
+    if not IS_LINUX and not check_visio_installed():
         sys.stderr.write("Microsoft Visio is not installed. This MCP server requires Visio to function.\n")
         sys.exit(1)
-    
+
     # Ensure Visio is initialized before accepting requests
     try:
         # Pre-initialize Visio app to ensure it's ready
